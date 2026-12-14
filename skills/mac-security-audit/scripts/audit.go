@@ -4,9 +4,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -56,6 +59,9 @@ func read(ctx context.Context, args []string) (string, string) {
 		return "", "Час очікування вичерпано"
 	case err != nil && !errors.As(err, &exitErr):
 		return "", "Утиліта недоступна"
+	case args[0] == "/usr/bin/codesign":
+		// codesign -d reports on stderr and exits 1 for unsigned code.
+		return strings.TrimSpace(warnings.String()), ""
 	case err != nil && args[0] == "/usr/bin/defaults":
 		return "", "Не вдалося прочитати локальний параметр"
 	case err != nil || len(bytes.TrimSpace(warnings.Bytes())) != 0:
@@ -117,6 +123,20 @@ func audit(ctx context.Context, profile string, idle int, run func(context.Conte
 	}
 	value, reason := run(ctx, []string{"/usr/bin/pmset", "-g", "custom"})
 	r.Items = append(r.Items, display(value, reason, idle))
+	value, reason = run(ctx, []string{"/bin/ps", "-axo", "pid=,comm="})
+	r.Items = append(r.Items, processes(value, reason, os.Getpid()))
+	home, _ := os.UserHomeDir()
+	r.Items = append(r.Items, apps(ctx, run, "/Applications", filepath.Join(home, "Applications")))
+	brewItem := Item{"brew", "Пакети Homebrew", unsupported, "—", "Homebrew не знайдено."}
+	for _, bin := range []string{"/opt/homebrew/bin/brew", "/usr/local/bin/brew"} {
+		if _, err := os.Stat(bin); err == nil {
+			// brew reads only its local cache here: no update, analytics or network.
+			value, reason = run(ctx, []string{"/usr/bin/env", "HOME=" + home, "HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_ANALYTICS=1", "HOMEBREW_NO_ENV_HINTS=1", bin, "info", "--installed", "--json=v2"})
+			brewItem = brew(value, reason)
+			break
+		}
+	}
+	r.Items = append(r.Items, brewItem)
 	r.checklist()
 	r.summarize()
 	return r
@@ -158,5 +178,187 @@ func display(value, reason string, limit int) Item {
 		}
 		item.Note = fmt.Sprintf("Найдовший таймер — %d хв. Орієнтир — до %d хв. Це окремо від блокування.", worst, limit)
 	}
+	return item
+}
+
+var safeName = regexp.MustCompile(`^[\p{L}\p{N} ._()+@-]{1,64}$`)
+
+// Only the executable name and a location class reach the report: full paths reveal the user name.
+func processes(value, reason string, self int) Item {
+	item := Item{"processes", "Процеси з ненадійних розташувань", unknown, medium, "Перевірте походження програм у «Моніторингу активності». Це ознака для перевірки, а не доказ зараження."}
+	if reason != "" {
+		item.Note = reason + ". " + item.Note
+		return item
+	}
+	if value == "" {
+		return item
+	}
+	var found []string
+	for line := range strings.Lines(value) {
+		pidText, exe, ok := strings.Cut(strings.TrimSpace(line), " ")
+		pid, err := strconv.Atoi(pidText)
+		if !ok || err != nil || pid <= 0 {
+			return item
+		}
+		exe = strings.TrimSpace(exe)
+		if pid == self || !strings.HasPrefix(exe, "/") {
+			continue
+		}
+		place := location(exe)
+		if place == "" {
+			continue
+		}
+		if label := shown(exe[strings.LastIndex(exe, "/")+1:]) + " (" + place + ")"; !slices.Contains(found, label) {
+			found = append(found, label)
+		}
+	}
+	if len(found) == 0 {
+		item.State = pass
+		item.Priority = "—"
+		item.Note = "Процесів із тимчасових, спільних і прихованих папок чи «Завантажень» не знайдено."
+		return item
+	}
+	item.State = fail
+	item.Note = fmt.Sprintf("Знайдено %s. %s", list(found), item.Note)
+	return item
+}
+
+func location(exe string) string {
+	parts := strings.Split(exe, "/")
+	switch {
+	case strings.HasPrefix(parts[len(parts)-1], "."):
+		return "прихований файл"
+	case slices.ContainsFunc([]string{"/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/var/folders/", "/private/var/folders/"}, func(p string) bool { return strings.HasPrefix(exe, p) }):
+		return "тимчасова папка"
+	case strings.HasPrefix(exe, "/Users/Shared/"):
+		return "спільна папка"
+	case len(parts) > 4 && parts[1] == "Users" && parts[3] == "Downloads":
+		return "Завантаження"
+	}
+	// Developer tools live in dot folders of the home directory, so only Library is checked.
+	if _, rest, ok := strings.Cut(exe, "/Library/"); ok && strings.Contains("/"+rest, "/.") {
+		return "прихована папка"
+	}
+	return ""
+}
+
+func shown(name string) string {
+	if !safeName.MatchString(name) {
+		return "назву приховано"
+	}
+	return name
+}
+
+// list gives the count and at most five labels.
+func list(labels []string) string {
+	text := fmt.Sprintf("%d: %s", len(labels), strings.Join(labels[:min(len(labels), 5)], ", "))
+	if len(labels) > 5 {
+		text += fmt.Sprintf(" та ще %d", len(labels)-5)
+	}
+	return text
+}
+
+// Signer names stay out of the report: only the signature kind is evidence.
+func apps(ctx context.Context, run func(context.Context, []string) (string, string), dirs ...string) Item {
+	item := Item{"apps", "Підписи встановлених програм", unknown, medium, "Перевірте походження цих програм. Віддавайте перевагу версіям, підписаним розробником і нотаризованим Apple."}
+	var found []string
+	checked, failed := 0, 0
+	for _, dir := range dirs {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			name, ok := strings.CutSuffix(e.Name(), ".app")
+			if !ok {
+				continue
+			}
+			checked++
+			value, reason := run(ctx, []string{"/usr/bin/codesign", "-dvv", filepath.Join(dir, e.Name())})
+			lines := strings.Split(value, "\n")
+			switch {
+			case reason != "":
+				failed++
+			case slices.Contains(lines, "Signature=adhoc"):
+				found = append(found, shown(name)+" (ad-hoc)")
+			case strings.HasSuffix(value, "code object is not signed at all"):
+				found = append(found, shown(name)+" (без підпису)")
+			case slices.ContainsFunc(lines, func(l string) bool { return strings.HasPrefix(l, "Authority=") }):
+			default:
+				failed++
+			}
+		}
+	}
+	unchecked := ""
+	if failed > 0 {
+		unchecked = fmt.Sprintf("Не вдалося перевірити — %d. ", failed)
+	}
+	switch {
+	case len(found) > 0:
+		item.State = fail
+		item.Note = fmt.Sprintf("Без підпису розробника знайдено %s. %s%s", list(found), unchecked, item.Note)
+	case checked == 0:
+		item.Note = "Програм не знайдено. " + item.Note
+	case failed > 0:
+		item.Note = unchecked + item.Note
+	default:
+		item.State = pass
+		item.Priority = "—"
+		item.Note = fmt.Sprintf("Усі %d програм підписано розробником.", checked)
+	}
+	return item
+}
+
+type brewState struct {
+	Outdated   bool `json:"outdated"`
+	Deprecated bool `json:"deprecated"`
+	Disabled   bool `json:"disabled"`
+}
+
+func brew(value, reason string) Item {
+	item := Item{"brew", "Пакети Homebrew", unknown, medium, "Виконайте brew update і brew upgrade. Пакети без підтримки замініть або видаліть. Дані — з останнього brew update."}
+	if reason != "" {
+		item.Note = reason + ". " + item.Note
+		return item
+	}
+	var data struct {
+		Formulae []struct {
+			Name string `json:"name"`
+			brewState
+		} `json:"formulae"`
+		Casks []struct {
+			Token string `json:"token"`
+			brewState
+		} `json:"casks"`
+	}
+	if json.Unmarshal([]byte(value), &data) != nil || data.Formulae == nil || data.Casks == nil {
+		return item
+	}
+	var outdated, unsupported []string
+	add := func(name string, s brewState) {
+		if s.Deprecated || s.Disabled {
+			unsupported = append(unsupported, shown(name))
+		} else if s.Outdated {
+			outdated = append(outdated, shown(name))
+		}
+	}
+	for _, f := range data.Formulae {
+		add(f.Name, f.brewState)
+	}
+	for _, c := range data.Casks {
+		add(c.Token, c.brewState)
+	}
+	if len(outdated)+len(unsupported) == 0 {
+		item.State = pass
+		item.Priority = "—"
+		item.Note = "Оновлень і пакетів без підтримки немає. Дані — з останнього brew update."
+		return item
+	}
+	var parts []string
+	if len(outdated) > 0 {
+		parts = append(parts, "Потребують оновлення — "+list(outdated)+".")
+	}
+	if len(unsupported) > 0 {
+		parts = append(parts, "Без підтримки в Homebrew — "+list(unsupported)+".")
+	}
+	item.State = fail
+	item.Note = strings.Join(append(parts, item.Note), " ")
 	return item
 }
