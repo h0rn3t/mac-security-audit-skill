@@ -1,0 +1,4 @@
+interface:
+  display_name: "Безпека Mac"
+  short_description: "Перевірка налаштувань macOS зі звітом українською"
+  default_prompt: "Використай $mac-security-audit для перевірки цього Mac і надай звіт українською."
