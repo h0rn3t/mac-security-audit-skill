@@ -1,0 +1,16 @@
+{
+  "name": "mac-security-audit",
+  "owner": {
+    "name": "Eugene Shershen"
+  },
+  "metadata": {
+    "description": "Плагін перевірки безпеки Mac зі звітом українською"
+  },
+  "plugins": [
+    {
+      "name": "mac-security-audit",
+      "source": "./",
+      "description": "Перевірка налаштувань безпеки локального Mac зі звітом українською"
+    }
+  ]
+}

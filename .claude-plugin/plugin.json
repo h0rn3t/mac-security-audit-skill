@@ -1,0 +1,8 @@
+{
+  "name": "mac-security-audit",
+  "description": "Перевірка налаштувань безпеки локального Mac зі звітом українською",
+  "version": "1.0.0",
+  "author": { "name": "Eugene Shershen" },
+  "repository": "https://github.com/h0rn3t/mac-security-audit-skill",
+  "keywords": ["macos", "security", "audit"]
+}
